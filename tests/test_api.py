@@ -100,23 +100,20 @@ def test_request_id_header_present(client):
 
 
 def test_metrics_label_by_route_template_not_raw_path(client):
-    # Hitting the same template twice must land in ONE series; the raw
-    # path would mint a new series per invented URL (cardinality blowup).
+    # Same route template twice must land in one series.
     probe = "/this-path-does-not-exist-12345"
     assert client.get(probe).status_code == 404
     assert client.get(probe).status_code == 404
     r = client.get("/metrics")
     assert r.status_code == 200
-    # The 404s collapse into a single "unmatched" series — never the
-    # raw invented path, and exactly one series for both requests.
+    # Both 404s share the single "unmatched" series.
     assert 'endpoint="unmatched"' in r.text
     assert "this-path-does-not-exist" not in r.text
     assert 'http_requests_total{endpoint="unmatched",method="GET",status="404"} 2.0' in r.text
 
 
 def test_duration_histogram_uses_route_template(client):
-    # /version is a real route: its duration series is labelled by the
-    # template, and the histogram count grows with requests.
+    # A real route labels its series by template.
     client.get("/version")
     r = client.get("/metrics")
     assert 'http_request_duration_seconds_count{endpoint="/version"}' in r.text

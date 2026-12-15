@@ -1,18 +1,10 @@
-"""GPU telemetry: real ``nvidia-smi`` readings, or a labelled mock.
+"""GPU telemetry from nvidia-smi, or a mock when there's no GPU.
 
-Two providers behind one interface, mirroring Project 3's engine split:
-
-* ``nvidia-smi`` — shells out to
-  ``nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits``
-  and parses the CSV. Used on GPU hosts / GPU node pools.
-* ``mock`` — deterministic synthetic readings (seeded per GPU, varying
-  smoothly with time) for laptops, CI, and this repo's tests. Every
-  reading carries ``source="mock"`` so mock numbers are never mistaken
-  for real GPU telemetry in dashboards or alerts.
-
-``GPU_SOURCE=auto`` picks nvidia-smi when the binary is on PATH and
-falls back to mock. ``GPU_SOURCE=nvidia-smi`` fails fast when the
-binary is missing — production must never silently report mock data.
+Two providers behind one interface. The mock produces smooth,
+deterministic readings for laptops and CI; every reading carries
+source="mock" so it can't pass as real telemetry. GPU_SOURCE=auto
+picks nvidia-smi when the binary exists; GPU_SOURCE=nvidia-smi
+refuses to start without it.
 """
 from __future__ import annotations
 
@@ -57,11 +49,9 @@ class GPUReading:
 
 
 def parse_nvidia_smi_csv(output: str) -> list[GPUReading]:
-    """Parse ``--format=csv,noheader,nounits`` output into readings.
+    """Parse --format=csv,noheader,nounits output.
 
-    Raises ValueError on a malformed line — a parser that silently
-    drops GPUs would hide exactly the failures monitoring exists to
-    catch.
+    Raises ValueError on a malformed line rather than dropping a GPU.
     """
     readings: list[GPUReading] = []
     for line in output.strip().splitlines():
@@ -108,11 +98,10 @@ class NvidiaSmiProvider:
 
 
 class MockGPUProvider:
-    """Synthetic GPUs: smooth sine-wave load, stable across calls.
+    """Synthetic GPUs with smooth sine-wave load.
 
-    Values depend only on (gpu index, time bucket), so repeated reads
-    within the same second agree — tests can assert on shape and
-    ranges without flakiness.
+    Values depend only on GPU index and time, so repeated reads in
+    the same second agree and tests don't flake.
     """
 
     source = "mock"
@@ -148,7 +137,6 @@ class MockGPUProvider:
 
 
 def build_provider(gpu_source: str, mock_gpu_count: int = 2):
-    """Resolve GPU_SOURCE to a provider (see module docstring)."""
     if gpu_source == "mock":
         return MockGPUProvider(gpu_count=mock_gpu_count)
     if gpu_source == "nvidia-smi":
@@ -158,7 +146,6 @@ def build_provider(gpu_source: str, mock_gpu_count: int = 2):
                 "refusing to fall back to mock data"
             )
         return NvidiaSmiProvider()
-    # auto
     if shutil.which("nvidia-smi") is not None:
         return NvidiaSmiProvider()
     return MockGPUProvider(gpu_count=mock_gpu_count)

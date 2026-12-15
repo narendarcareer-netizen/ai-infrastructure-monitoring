@@ -1,9 +1,7 @@
-"""Validate the shipped Prometheus/Grafana/K8s config files.
+"""Check the shipped config files parse and reference real metrics.
 
-These files are the product as much as the Python is: a typo'd alert
-rule or a dashboard panel querying a metric that does not exist fails
-silently in production. CI runs these checks so the configs stay
-honest.
+A typo'd metric name in a panel or alert fails silently — empty
+panel, alert that never fires — so these run in CI.
 """
 import json
 import re
@@ -13,8 +11,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Metrics this service (and Projects 1/3) actually expose. Dashboard
-# panels and alert expressions must only reference these names.
+# Metrics the services actually expose; panels and alerts may only
+# reference these.
 KNOWN_METRICS = {
     # this service
     "http_requests_total",
@@ -81,11 +79,9 @@ def test_alert_rules_well_formed():
 
 
 def test_alert_expressions_use_known_metrics():
-    # Same silent-failure class as the dashboard check: an alert on a
-    # mistyped metric name never fires and never errors. Every
-    # underscore identifier in every alert expression (both the plain
-    # Prometheus file and the Operator PrometheusRule) must be a real
-    # series, a histogram suffix of one, or a PromQL function.
+    # An alert on a mistyped metric never fires and never errors, so
+    # every identifier in every alert expression must be a real series,
+    # a histogram suffix, or a PromQL function.
     promql_functions = {"histogram_quantile", "clamp_min", "clamp_max", "rate", "sum"}
     exprs = []
     doc = load_yaml("prometheus/alerts.yml")

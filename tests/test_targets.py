@@ -126,8 +126,7 @@ def test_summary_rollup():
 
 
 def test_summary_reports_never_checked_targets():
-    # Before the first round every target is "never checked" and the
-    # oldest-check age is None — "no data" must not read as "fresh".
+    # Before any check: never-checked count is all, age is None.
     checker = TargetChecker(
         [Target("a", "http://a:8000"), Target("b", "http://b:8000")]
     )
@@ -162,9 +161,7 @@ def test_error_rate_gauge_tracks_check_outcomes():
 
 
 def test_last_check_timestamp_gauge_tracks_checks():
-    # Before any check the gauge is 0 ("never checked"); after a check
-    # it holds the check's Unix timestamp, so a dead scrape loop is
-    # visible in Prometheus instead of hiding behind a stale up=1.
+    # Gauge is 0 before any check, then holds the check timestamp.
     checker = TargetChecker([Target("svc", "http://svc:8000")])
     assert (
         REGISTRY.get_sample_value(
@@ -183,10 +180,7 @@ def test_last_check_timestamp_gauge_tracks_checks():
 
 
 def test_consecutive_failures_streak_increments_and_resets():
-    # The streak is the early outage signal: it must climb on every
-    # failure flavour (HTTP error and connection error alike) and
-    # reset to 0 on the first success — a lifetime error rate alone
-    # would still read "mostly fine" right after a target dies.
+    # Streak climbs on any failure kind and resets on first success.
     checker = TargetChecker([Target("streaksvc", "http://streaksvc:8000")])
     outcomes = iter(["http500", "conn", "http500", "ok", "conn"])
 
@@ -226,8 +220,7 @@ def test_summary_reports_max_consecutive_failures():
 
 
 def test_check_duration_histogram_observes_every_check():
-    # Success and failure both observe: a histogram that only timed
-    # successes would hide exactly the slow-failure case it exists for.
+    # Failures are timed too, not just successes.
     checker = TargetChecker([Target("dursvc", "http://dursvc:8000")])
     responses = iter([httpx.Response(200), httpx.Response(503)])
     client = make_client(lambda req: next(responses))
@@ -240,8 +233,7 @@ def test_check_duration_histogram_observes_every_check():
 
 
 def test_last_check_timestamp_gauge_updates_on_failed_check():
-    # A failed check still stamps the gauge: "checked and down" must
-    # not look identical to "never checked".
+    # A failed check still stamps the gauge.
     def boom(req):
         raise httpx.ConnectError("refused", request=req)
 
@@ -319,8 +311,7 @@ def test_from_env_disable_loop_values(monkeypatch, raw, expected):
     ],
 )
 def test_from_env_rejects_bad_numbers(monkeypatch, var, raw):
-    # A zero/negative interval would spin the scrape loop hot; a junk
-    # value must fail fast naming the variable, not deep in float().
+    # Bad intervals fail fast, naming the variable.
     monkeypatch.setenv(var, raw)
     with pytest.raises(ValueError, match=var):
         Settings.from_env()

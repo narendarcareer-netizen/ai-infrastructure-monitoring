@@ -1,10 +1,7 @@
-"""Health-checking of inference targets.
+"""Health checks for inference targets.
 
-The checker polls each target's ``/health`` endpoint (the same probe
-Kubernetes uses), records up/latency/status, and publishes the result
-to Prometheus. The HTTP client is injectable so tests can drive every
-branch — success, HTTP error, connection failure, timeout — without a
-real server.
+Polls each target's /health and publishes the result to Prometheus.
+The HTTP client is injectable so tests can fake the transport.
 """
 from __future__ import annotations
 
@@ -99,9 +96,8 @@ class TargetChecker:
                 ).inc()
                 metrics.SCRAPE_ERRORS.labels(target=target.name).inc()
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            # InvalidURL is not an HTTPError subclass in httpx — without
-            # catching it here, one bad URL would crash the whole round
-            # instead of recording a failed check for that target.
+            # InvalidURL isn't an HTTPError subclass in httpx; catch it
+            # too, or one bad URL crashes the whole round.
             status.up = False
             status.last_status_code = None
             status.last_latency_seconds = time.perf_counter() - started
@@ -113,11 +109,8 @@ class TargetChecker:
             metrics.SCRAPE_ERRORS.labels(target=target.name).inc()
         metrics.TARGET_UP.labels(target=target.name).set(1 if status.up else 0)
         metrics.TARGET_ERROR_RATE.labels(target=target.name).set(status.error_rate)
-        # Streak + duration histogram: error_rate is a lifetime average
-        # that moves slowly, so a target that just went down still reads
-        # "mostly fine" for a while. The consecutive-failure streak
-        # reacts on the first bad round, and the histogram gives p95
-        # check latency over a window instead of one last sample.
+        # The streak reacts on the first bad round; the lifetime error
+        # rate still reads "mostly fine" for a while after a target dies.
         metrics.TARGET_CONSECUTIVE_FAILURES.labels(target=target.name).set(
             status.consecutive_failures
         )
@@ -125,11 +118,8 @@ class TargetChecker:
             metrics.TARGET_CHECK_DURATION.labels(target=target.name).observe(
                 status.last_latency_seconds
             )
-        # Both branches above stamp last_checked_at, so publish it here
-        # once: a gauge stuck at 0 means "never checked" (dead loop),
-        # while a frozen old value means "checks stopped" — either way
-        # the staleness is visible in Prometheus instead of hiding
-        # behind a stale up=1.
+        # Publish the check time so a dead loop shows up as a stale
+        # gauge instead of hiding behind up=1.
         if status.last_checked_at is not None:
             metrics.TARGET_LAST_CHECK.labels(target=target.name).set(
                 status.last_checked_at
@@ -145,17 +135,13 @@ class TargetChecker:
     ) -> list[TargetStatus]:
         own_client = client is None
         if own_client:
-            # trust_env=False: targets are internal services — health
-            # checks must never be routed through an HTTP(S) proxy from
-            # the environment (and proxy env parsing must never break
-            # a check round).
+            # trust_env=False: internal targets must not go through a
+            # proxy from the environment (that broke check rounds once).
             client = httpx.AsyncClient(trust_env=False)
         try:
-            # Concurrent: one slow target must not delay the round for
-            # every other target (a 3s timeout x N targets sequential
-            # would stretch a 15s scrape interval past usefulness).
+            # Concurrent, so one slow target doesn't hold up the round.
             # check_one records failures instead of raising, so gather
-            # cannot lose a target's result to a sibling's error.
+            # can't lose a result to a sibling's error.
             return list(
                 await asyncio.gather(
                     *(self.check_one(t, client) for t in self.targets)
@@ -186,17 +172,13 @@ class TargetChecker:
             "max_target_latency_seconds": (
                 round(max(latencies), 4) if latencies else None
             ),
-            # Worst current failure streak: 0 means every target's last
-            # check passed; a growing value is the earliest outage signal
-            # in the summary (it moves before the lifetime error rate).
+            # Earliest outage signal in the summary: moves before the
+            # lifetime error rate does.
             "max_consecutive_failures": max(
                 (s.consecutive_failures for s in statuses), default=0
             ),
-            # Staleness at a glance: any target never checked means the
-            # loop has not reached it yet (or died before the first
-            # round); oldest_check_age_seconds is None until every
-            # target has at least one check, so "no data" never reads
-            # as "fresh".
+            # oldest_check_age_seconds stays None until every target has
+            # been checked once, so "no data" never reads as "fresh".
             "targets_never_checked": len(statuses) - len(checked_at),
             "oldest_check_age_seconds": (
                 round(time.time() - min(checked_at), 1)

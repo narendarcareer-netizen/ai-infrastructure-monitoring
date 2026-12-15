@@ -1,47 +1,8 @@
-"""Prometheus metrics for AI infrastructure monitoring.
+"""Prometheus metric definitions.
 
-Metric naming follows the Prometheus convention (snake_case, base
-units in the name: ``_seconds``, ``_bytes``, ``_percent``,
-``_celsius``). The catalog:
-
-Self (RED — rate/errors/duration of this service):
-  http_requests_total{method,endpoint,status}
-  http_request_duration_seconds{endpoint}
-  (endpoint is the route template, e.g. /api/targets — unmatched
-  paths collapse into one "unmatched" series so a 404 scan cannot
-  blow up metric cardinality)
-
-Targets (the inference services being watched):
-  inference_target_up{target}                  1 = last health check OK
-  inference_target_latency_seconds{target}     last health-check latency
-  inference_target_check_duration_seconds{target}
-                                               health-check duration histogram
-                                               (percentiles over time — the
-                                               gauge above only holds the
-                                               most recent sample)
-  inference_target_consecutive_failures{target}
-                                               current run of failed checks
-                                               (0 after any success — a streak
-                                               separates a blip from an outage
-                                               faster than the error rate)
-  inference_target_error_rate{target}          failed / total checks (0..1)
-  inference_target_checks_total{target,result} ok | error
-  inference_target_last_check_timestamp_seconds{target}
-                                               Unix time of the last check
-                                               (0 = never checked — a stale
-                                               loop shows up here, not as a
-                                               frozen "up" value)
-
-GPU (from app.gpu providers; ``source`` label separates real/mock):
-  gpu_utilization_percent{gpu,source}
-  gpu_memory_used_bytes{gpu,source}
-  gpu_memory_total_bytes{gpu,source}
-  gpu_memory_used_fraction{gpu,source}         used / total (0..1)
-  gpu_temperature_celsius{gpu,source}
-
-Monitoring health:
-  monitoring_scrape_errors_total{target}       failed check rounds
-  monitoring_gpu_read_errors_total             failed GPU reads
+Names follow the usual convention: snake_case, base unit in the
+name (_seconds, _bytes, _percent, _celsius). Metric help strings
+say what each one means; the README covers the ones worth knowing.
 """
 from __future__ import annotations
 
@@ -120,7 +81,6 @@ GPU_READ_ERRORS = Counter(
 
 
 def publish_gpu_readings(readings) -> None:
-    """Write one round of GPU readings into the gauges."""
     for r in readings:
         gpu = str(r.index)
         GPU_UTILIZATION.labels(gpu=gpu, source=r.source).set(r.utilization_percent)

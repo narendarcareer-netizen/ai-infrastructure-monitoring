@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Validate Prometheus / Alertmanager / Grafana / K8s configs.
+"""Validate the shipped configs without pytest (CI / pre-commit).
 
-Standalone version of tests/test_config_files.py for use in CI and
-pre-commit hooks without pytest: parses every YAML/JSON file, checks
-alert rules carry severity + summary, and confirms the Grafana
-dashboard is valid JSON with panels. Exits non-zero on any failure.
+Parses every YAML/JSON file, checks alerts carry severity + summary,
+and confirms the dashboard is valid JSON with panels.
 """
 import json
 import sys

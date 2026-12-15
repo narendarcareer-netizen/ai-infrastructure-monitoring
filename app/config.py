@@ -1,9 +1,7 @@
-"""Environment-driven configuration for the monitoring service.
+"""Settings from environment variables.
 
-All settings come from environment variables so the same image runs
-locally, in docker-compose, and in Kubernetes (ConfigMap) without
-rebuilds. Parsing is strict: a malformed TARGETS entry fails fast at
-startup instead of silently monitoring nothing.
+Parsing is strict on purpose: a malformed TARGETS entry should fail
+startup, not quietly monitor nothing.
 """
 from __future__ import annotations
 
@@ -44,11 +42,10 @@ class Target:
 
 
 def parse_targets(raw: str) -> list[Target]:
-    """Parse TARGETS: comma-separated ``name=url`` pairs.
+    """Parse TARGETS: comma-separated name=url pairs.
 
-    Example: ``sentiment=http://ai-inference:8000,llm=http://llm-gateway:8000``
-    An empty string means "no targets" (the service still serves its own
-    metrics and GPU readings).
+    E.g. "sentiment=http://ai-inference:8000,llm=http://llm-gateway:8000".
+    Empty means no targets.
     """
     targets: list[Target] = []
     if not raw.strip():
@@ -75,16 +72,12 @@ def parse_targets(raw: str) -> list[Target]:
 @dataclass(frozen=True)
 class Settings:
     targets: list[Target] = field(default_factory=list)
-    # Seconds between target health-check rounds.
     scrape_interval_seconds: float = 15.0
-    # Per-target HTTP timeout for health checks.
     check_timeout_seconds: float = 3.0
-    # GPU telemetry source: auto | mock | nvidia-smi.
-    # auto = nvidia-smi when the binary exists, mock otherwise.
+    # auto | mock | nvidia-smi; auto uses nvidia-smi if present, else mock.
     gpu_source: str = "auto"
-    # Number of GPUs the mock provider simulates.
     mock_gpu_count: int = 2
-    # Disable the background scrape loop (tests drive checks manually).
+    # Tests turn the loop off and drive checks manually.
     disable_loop: bool = False
 
     @classmethod

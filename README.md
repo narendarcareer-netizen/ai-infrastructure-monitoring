@@ -1,108 +1,86 @@
-# AI Infrastructure Monitoring — Prometheus / Grafana / Alerting
+# AI Infrastructure Monitoring
 
-The observability layer for the AI Infrastructure portfolio: a
-monitoring service that health-checks the inference services
-(Project 1 sentiment API, Project 3 vLLM gateway), publishes GPU
-telemetry, and ships with a complete Prometheus + Alertmanager +
-Grafana stack — scrape config, alert rules, and a provisioned
-dashboard — for latency, GPU saturation, and health.
+I built this to watch the inference services from my other projects — a sentiment API and a vLLM gateway. Both of them expose `/health` and `/metrics`, but on their own I had no single place that said "this one is down, that one is getting slow, and the GPU is about to run out of memory." This service is that place.
 
-Project 4 of a 5-project AI Infrastructure portfolio. Projects 1–3
-built and deployed the workloads; this project watches them.
+It's a small FastAPI app. Every 15 seconds (configurable) it hits each target's `/health`, records whether it answered, how long it took, and how many checks in a row have failed. It also reads GPU telemetry — utilization, memory, temperature — either from `nvidia-smi` on a real GPU host or from a mock provider on a laptop. Everything goes out in Prometheus format on `/metrics`, and the repo ships the rest of the stack to go with it: a Prometheus scrape config, alert rules, an Alertmanager config, and a Grafana dashboard that's provisioned automatically.
 
-```
-  ┌────────────────────┐  /health checks   ┌──────────────────────┐
-  │ monitoring service │ ─────────────────► │ ai-inference (P1)    │
-  │ FastAPI :8000      │ ─────────────────► │ llm-gateway  (P3)    │
-  │ /metrics /api/*    │                    └──────────────────────┘
-  │ GPU: nvidia-smi    │
-  │   or mock (labelled)│
-  └─────────┬──────────┘
-            │ scrape 15s
-  ┌─────────▼──────────┐   alerts    ┌──────────────────────┐
-  │ Prometheus :9090   │ ──────────► │ Alertmanager :9093   │
-  └─────────┬──────────┘             └──────────────────────┘
-            │ query
-  ┌─────────▼──────────┐
-  │ Grafana :3000      │  provisioned dashboard:
-  └────────────────────┘  inference & GPU health
-```
+This is project 4 of 5 in a portfolio I'm building. Projects 1–3 are the workloads; this one watches them.
 
-## What it does
+## How the pieces fit
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /` | Service info, configured targets, GPU source |
-| `GET /version` | Service name + version |
-| `GET /health` | Liveness probe — process is up |
-| `GET /ready` | Readiness probe — checker + GPU provider initialized |
-| `GET /api/targets` | JSON health status per target (up, latency, error rate) |
-| `GET /api/gpu` | JSON GPU readings, labelled `source: mock` or `nvidia-smi` |
-| `GET /api/summary` | Rollup: targets up/down, worst latency, GPU peaks |
-| `GET /metrics` | Prometheus exposition (see catalog below) |
+The monitoring service does the checking itself instead of leaving it to Prometheus blackbox probes, because I wanted the failure streak and the check duration as first-class metrics, not something I'd have to reconstruct from `up` samples later.
 
-A background loop (every `SCRAPE_INTERVAL_SECONDS`, default 15s)
-health-checks each target's `/health` and refreshes GPU gauges.
-Health checks use `trust_env=False` — internal targets are never
-routed through an environment proxy.
+The flow is simple:
 
-## Metrics catalog
+1. A background loop calls `GET {target}/health` for every configured target, concurrently, with a 3-second timeout each.
+2. Results land in Prometheus gauges and counters (details below) and in an in-memory status per target that the JSON endpoints serve.
+3. Prometheus scrapes `/metrics` every 15s, evaluates `prometheus/alerts.yml`, and forwards firing alerts to Alertmanager.
+4. Grafana reads from Prometheus. The dashboard in `grafana/dashboards/ai-infrastructure.json` covers target health, p95 predict latency and time-to-first-token from the inference services, GPU utilization/memory/temperature, and the monitoring service's own scrape errors.
 
-| Metric | Labels | Meaning |
-|---|---|---|
-| `http_requests_total` | method, endpoint, status | Requests to this service (RED: rate) |
-| `http_request_duration_seconds` | endpoint | Request duration histogram (RED: duration) |
-| `inference_target_up` | target | 1 if the last health check succeeded |
-| `inference_target_latency_seconds` | target | Last health-check latency |
-| `inference_target_check_duration_seconds` | target | Health-check duration histogram (p95 over time) |
-| `inference_target_consecutive_failures` | target | Current run of failed checks (0 after any success) |
-| `inference_target_error_rate` | target | Fraction of health checks that failed (0..1) |
-| `inference_target_checks_total` | target, result | Health checks by outcome (ok/error) |
-| `gpu_utilization_percent` | gpu, source | GPU utilization % |
-| `gpu_memory_used_bytes` / `gpu_memory_total_bytes` | gpu, source | GPU memory |
-| `gpu_memory_used_fraction` | gpu, source | GPU memory used / total (0..1) |
-| `gpu_temperature_celsius` | gpu, source | GPU temperature |
-| `monitoring_scrape_errors_total` | target | Failed check rounds |
-| `monitoring_gpu_read_errors_total` | — | Failed GPU telemetry reads |
+One detail that matters: health checks run with `trust_env=False`. Early on, a proxy environment variable broke check rounds against local targets — httpx tried to parse it and the whole round failed. Internal health checks should never go through a proxy anyway, so the client ignores proxy env vars entirely. There's a regression test for the related `InvalidURL` case, which in httpx is not an `HTTPError` subclass and would otherwise crash a round instead of recording one failed target.
 
-**GPU source honesty:** `GPU_SOURCE=auto` uses `nvidia-smi` when the
-binary exists and falls back to a synthetic mock otherwise.
-`GPU_SOURCE=nvidia-smi` fails fast without the binary — production
-must never silently report mock data. Every GPU series carries a
-`source` label so mock numbers are never mistaken for real telemetry.
+## Endpoints
 
-## Alerts (prometheus/alerts.yml)
+- `GET /` — service info: configured target names, GPU source, uptime
+- `GET /version` — name and version
+- `GET /health` / `GET /ready` — liveness and readiness probes
+- `GET /api/targets` — per-target JSON: up or down, last status code, last latency, error rate, consecutive failures, last error
+- `GET /api/gpu` — current GPU readings as JSON
+- `GET /api/summary` — the rollup I actually look at: targets up/down, worst latency, worst failure streak, whether any target has never been checked, oldest check age, GPU peaks
+- `GET /metrics` — Prometheus exposition
 
-| Alert | Condition | Severity |
-|---|---|---|
-| `InferenceTargetDown` | `inference_target_up == 0` for 1m | critical |
-| `InferenceTargetFailureStreak` | 3+ consecutive failed checks | warning |
-| `PrometheusTargetDown` | `up == 0` for 1m | critical |
-| `HighTargetCheckErrorRate` | >20% failed checks over 5m | warning |
-| `HighInferenceLatency` | p95 `predict_latency_seconds` > 500ms | warning |
-| `HighLLMTimeToFirstToken` | p95 `llm_ttft_seconds` > 2s | warning |
-| `SlowTargetHealthChecks` | health-check latency > 1s | warning |
-| `HighGPUUtilization` | GPU util > 90% for 10m | warning |
-| `GPUMemoryNearFull` | GPU memory > 92% | critical |
-| `HighGPUTemperature` | GPU temp > 85°C | warning |
-| `MonitoringScrapeErrors` / `GPUReadErrors` | monitoring itself failing | warning |
+If a target shows as down but you think it's fine, `/api/targets` has the `last_error` — usually it's a wrong URL in `TARGETS` (missing port, or a hostname that only resolves inside the compose network).
 
-Alertmanager routes by severity (critical repeats hourly). The
-receiver webhook in `alertmanager/alertmanager.yml` is a placeholder —
-point it at Slack/PagerDuty before relying on it.
+## Metrics worth knowing
+
+The full list is in `app/metrics.py`; these are the ones the alerts and dashboard lean on:
+
+- `inference_target_up{target}` — 1 if the last check got a 200.
+- `inference_target_consecutive_failures{target}` — current run of failed checks, reset to 0 on any success. This is the metric I care about most. The lifetime error rate (`inference_target_error_rate`) moves slowly, so a target that died a minute ago still reads "mostly fine." The streak reacts on the first bad round, which is why `InferenceTargetFailureStreak` fires at 3 — about 45 seconds at the default interval.
+- `inference_target_check_duration_seconds{target}` — histogram of health-check duration, including failed checks. A histogram that only timed successes would hide the slow-failure case, which is exactly the case where `/health` itself starts timing out.
+- `inference_target_last_check_timestamp_seconds{target}` — Unix time of the last check, 0 if never checked. If the scrape loop dies, this goes stale instead of leaving a frozen `up=1` behind.
+- `gpu_utilization_percent`, `gpu_memory_used_fraction`, `gpu_temperature_celsius` — each labelled with `gpu` and `source`.
+- `http_requests_total` and `http_request_duration_seconds` for this service itself, labelled by route template rather than raw path. Unmatched paths collapse into one `unmatched` series, so a client inventing URLs can't mint a new time series per 404.
+- `monitoring_scrape_errors_total` and `monitoring_gpu_read_errors_total` — so "the monitoring is broken" looks different from "the target is down."
+
+### About the GPU source label
+
+`GPU_SOURCE=auto` uses `nvidia-smi` when the binary is on PATH and falls back to a mock that generates smooth sine-wave readings for 2 fake 24 GiB GPUs. The mock exists so the dashboard and alerts can be exercised on a laptop or in CI. Every GPU series carries `source="mock"` or `source="nvidia-smi"`, and `/api/gpu` says the same, so mock numbers can't quietly pass as real telemetry.
+
+If you set `GPU_SOURCE=nvidia-smi` explicitly and the binary is missing, the service refuses to start. That's deliberate — I'd rather have a crash loop I notice than a dashboard full of invented numbers.
+
+## Alerts
+
+`prometheus/alerts.yml` has 12 rules in four groups. The ones I'd expect to page on:
+
+- `InferenceTargetDown` — `inference_target_up == 0` for 1m (critical)
+- `GPUMemoryNearFull` — GPU memory above 92% for 5m (critical)
+- `PrometheusTargetDown` — Prometheus itself can't scrape something (critical)
+
+The rest are warnings: failure streak ≥ 3, check error rate above 20% over 5m, health checks taking over 1s, p95 predict latency over 500ms, p95 time-to-first-token over 2s, GPU utilization over 90% for 10m, GPU temperature over 85°C, and the two "monitoring itself is failing" alerts.
+
+Alertmanager groups by alert name and severity; criticals repeat hourly, everything else every 4 hours. The receiver in `alertmanager/alertmanager.yml` is a placeholder webhook pointing at `http://localhost:5001/alerts` — point it at Slack or PagerDuty before you rely on any of this. If alerts seem to never fire, check Prometheus's Alerts page first to see whether rules are even evaluating; the placeholder receiver fails silently from the dashboard's point of view.
+
+Thresholds are starting points for a small deployment. The `for:` durations and latency budgets should be tuned to whatever SLOs the services actually have.
 
 ## Configuration
 
-| Variable | Default | Meaning |
+Everything is environment variables, so the same image runs locally, under compose, and in Kubernetes via the ConfigMap in `k8s/configmap.yaml`.
+
+| Variable | Default | What it does |
 |---|---|---|
-| `TARGETS` | _(empty)_ | `name=url` pairs, comma-separated: `sentiment=http://ai-inference:8000,llm=http://llm-gateway:8000` |
+| `TARGETS` | _(empty)_ | `name=url` pairs, comma-separated. Empty is allowed — the service still serves its own metrics and GPU readings. Malformed entries fail startup rather than silently monitoring nothing. |
 | `SCRAPE_INTERVAL_SECONDS` | `15` | Seconds between check rounds |
 | `CHECK_TIMEOUT_SECONDS` | `3` | Per-target health-check timeout |
-| `GPU_SOURCE` | `auto` | `auto` \| `mock` \| `nvidia-smi` |
-| `MOCK_GPU_COUNT` | `2` | GPUs simulated by the mock provider |
-| `MONITORING_DISABLE_LOOP` | `0` | Disable the background loop (tests) |
+| `GPU_SOURCE` | `auto` | `auto`, `mock`, or `nvidia-smi` |
+| `MOCK_GPU_COUNT` | `2` | How many GPUs the mock simulates |
+| `MONITORING_DISABLE_LOOP` | `0` | Turns off the background loop; the tests use this and drive checks manually |
 
-## Run it locally
+Numeric values are validated at startup — a zero or negative interval raises an error naming the variable instead of spinning the loop hot.
+
+## Running it
+
+Just the service, against a target you already have running:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -111,6 +89,8 @@ TARGETS="sentiment=http://127.0.0.1:8001" GPU_SOURCE=mock \
   uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
+Then poke at it:
+
 ```bash
 curl -s localhost:8000/api/summary
 curl -s localhost:8000/api/gpu
@@ -118,79 +98,44 @@ curl -s localhost:8000/metrics | grep gpu_utilization_percent
 ./scripts/smoke_test.sh
 ```
 
-## Run the full stack (Docker Compose)
+The smoke script hits `/health`, `/ready`, `/api/gpu`, `/api/summary`, and greps `/metrics` for the key series. Give it a base URL as an argument if the service isn't on `127.0.0.1:8000`.
+
+The full stack — monitoring, Prometheus, Alertmanager, Grafana — is one compose file:
 
 ```bash
 docker compose up --build
-# Grafana:      http://localhost:3000  (admin/admin — local demo credential)
-# Prometheus:   http://localhost:9090
-# Alertmanager: http://localhost:9093
-# Monitoring:   http://localhost:8000
 ```
 
-Grafana auto-provisions the Prometheus datasource and the
-**AI Infrastructure — Inference & GPU Health** dashboard (target
-health, p95 predict/TTFT latency, token throughput, GPU
-utilization/memory/temperature, scrape errors). On a GPU host,
-uncomment the `runtime: nvidia` block in `docker-compose.yml` for
-real `nvidia-smi` telemetry.
+Grafana is on http://localhost:3000 (admin/admin, a local demo credential — change it before this runs anywhere shared), Prometheus on :9090, Alertmanager on :9093, the monitoring service on :8000. The dashboard and datasource provision themselves. Panels that show predict latency or token throughput need the Project 1 and Project 3 services actually running; without them those panels are empty and the `ai-inference` / `llm-gateway` scrape jobs show as down, which is correct, just noisy. On a GPU host, uncomment the `runtime: nvidia` block in `docker-compose.yml` so the container can see `nvidia-smi`; without it you'll get `source="mock"` on the GPU panels even on real hardware.
 
-## Deploy to Kubernetes
-
-```bash
-docker build -t ai-infrastructure-monitoring:latest .
-kind load docker-image ai-infrastructure-monitoring:latest --name ai-infra
-kubectl apply -f k8s/
-kubectl port-forward svc/ai-monitoring 8000:80
-curl -s localhost:8000/api/summary
-```
-
-`k8s/` includes a ServiceMonitor and PrometheusRule for
-Prometheus-Operator clusters (e.g. kube-prometheus-stack); without
-the operator, scrape `/metrics` with a plain Prometheus using
-`prometheus/prometheus.yml` as the reference.
+For Kubernetes there's a plain set of manifests in `k8s/` — deployment, service, ConfigMap, plus a ServiceMonitor and PrometheusRule for clusters running the Prometheus Operator. Without the operator, scrape `/metrics` with a regular Prometheus using `prometheus/prometheus.yml` as the reference. `k8s/prometheusrule.yaml` mirrors the same alert rules as `prometheus/alerts.yml`; if you change a threshold, change it in both places (a test checks that alert expressions only reference metrics that exist, but it won't catch the two files drifting apart on thresholds).
 
 ## Tests
 
 ```bash
-pytest -q                       # 67 passed
-python scripts/check_configs.py # standalone config validation (CI)
+pytest -q                        # 67 tests
+python scripts/check_configs.py  # config validation without pytest
 ```
 
-Tests cover: GPU CSV parsing + mock determinism, target-check
-success/HTTP-error/connection-error/invalid-URL branches, config
-parsing strictness, API shape, Prometheus exposition, and validation
-of every shipped YAML/JSON config (alerts carry severity+summary,
-dashboard panels only reference metrics that exist).
+The tests cover the target checker (success, HTTP error, connection error, the invalid-URL regression, concurrent rounds finishing in one timeout window rather than N), the failure-streak and error-rate bookkeeping, `nvidia-smi` CSV parsing and the mock's determinism, config parsing strictness, and the API surface including how HTTP metrics get labelled.
 
-## Troubleshooting
+`tests/test_config_files.py` is the one I'd point at first if you're wondering why config files have tests at all. A dashboard panel querying a misspelled metric name doesn't error — it just renders empty forever, and an alert on a metric that doesn't exist never fires and never complains. So the tests parse every shipped YAML/JSON file, check that alerts carry a severity and a summary, and verify that every metric referenced by a panel or an alert expression is one the services actually expose. `scripts/check_configs.py` is the standalone version of that for CI or a pre-commit hook.
 
-| Symptom | Likely cause |
-|---|---|
-| `inference_target_up == 0` but service is up | `TARGETS` URL wrong (missing port / wrong service name) — check `/api/targets` `last_error` |
-| GPU panels show `source="mock"` on a GPU host | `nvidia-smi` not visible in the container — enable the NVIDIA runtime / device plugin |
-| `GPU_SOURCE=nvidia-smi` crashes at startup | By design: the binary is missing and mock fallback is refused |
-| Dashboard panels empty | Prometheus hasn't scraped yet (15s interval), or the inference services aren't running — panels for P1/P3 metrics need those services up |
-| Alerts never fire | Alertmanager webhook is a placeholder; check Prometheus → Alerts for rule evaluation first |
+## Where to look in the code
 
-## Verified on this build
+- `app/targets.py` — the checker. `check_one` records a result instead of raising, which is what makes the concurrent `check_all` safe. Most of the interesting decisions (streak vs. error rate, the last-check timestamp gauge) are in here.
+- `app/gpu.py` — the two GPU providers and the `nvidia-smi` CSV parser. The parser raises on a malformed line rather than dropping a GPU silently.
+- `app/config.py` — env parsing, including the `TARGETS` format and its validation.
+- `app/metrics.py` — every metric definition in one place.
+- `app/main.py` — the FastAPI app, the background loop, and the request middleware that labels metrics by route template.
 
-- `pytest`: **67/67 pass** (API incl. `/version`, GPU parsing/mock incl. the memory-fraction gauge, target checker incl. the invalid-URL regression, error-rate gauge, concurrent check rounds, consecutive-failure streak incl. reset-on-success, check-duration histogram observing successes and failures, `Settings.from_env` parsing + numeric validation, config-file validation incl. alert expressions referencing only known metrics, HTTP metrics labelled by route template with unmatched paths collapsing to one series, last-check timestamp gauge incl. the failed-check stamp, and `/api/summary` staleness fields `targets_never_checked` / `oldest_check_age_seconds` plus `max_consecutive_failures`).
-- Live smoke test: monitoring service ran against a real Project 1
-  instance — `up=true`, 3/3 checks ok at ~5ms latency; `/api/gpu`,
-  `/api/summary`, `/metrics` all verified via `scripts/smoke_test.sh`.
-  The live run caught a real bug (httpx proxy-env parsing breaking
-  check rounds), fixed with `trust_env=False` + an `InvalidURL`
-  regression test.
-- All YAML/JSON configs validated (`scripts/check_configs.py`).
-- **Not run here:** `docker build` / `docker compose up` /
-  `kubectl apply` / real `nvidia-smi` (no Docker, cluster, or GPU in
-  this environment) — run them on your own machine with the commands
-  above. Grafana/Prometheus were validated as config files, not
-  booted.
+## Limits
 
-## What's next (Project 5)
+I developed and tested this locally against stubbed and locally running targets — the smoke test ran against a real local instance of the Project 1 service, and the test suite drives the checker through fake transports. It has not run against a production fleet, and I haven't run the Docker or Kubernetes paths end to end in the environment where I built it (no Docker daemon, no cluster, no GPU there), so `docker compose up` and `kubectl apply -f k8s/` are validated as config files, not as live deployments. The `nvidia-smi` provider is tested through its CSV parser, not against real hardware.
 
-`production-ai-platform` — combine everything: CI/CD, autoscaling,
-and the monitoring from this project wired into one end-to-end
-platform.
+Other things to know before leaning on it:
+
+- Target status is in memory. Restart the service and the error rates and streaks start over; Prometheus keeps the history, the JSON endpoints don't.
+- There's no auth on any endpoint, including `/api/*`. Fine for a cluster-internal service behind a network policy; don't expose it publicly as-is.
+- Health checks only ask "did `/health` return 200." A service can pass that and still fail every real request — the predict-latency and TTFT alerts cover some of that gap, but only for the two services I built this around.
+- The Alertmanager receiver is a placeholder, as noted above. Nothing pages anyone until you replace it.

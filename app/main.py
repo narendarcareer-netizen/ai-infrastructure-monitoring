@@ -1,20 +1,9 @@
-"""AI infrastructure monitoring service.
+"""Monitoring service for the inference projects.
 
-The observability layer for the portfolio's inference services
-(Project 1 sentiment API, Project 3 vLLM gateway): it health-checks
-configured targets, publishes GPU telemetry, and exposes everything
-in Prometheus format for scraping, alerting (prometheus/alerts.yml),
-and Grafana dashboards (grafana/dashboards/).
-
-Endpoints:
-  GET /            service info + configured targets + GPU source
-  GET /version     service name + version
-  GET /health      liveness — process is up
-  GET /ready       readiness — checker + GPU provider initialized
-  GET /metrics     Prometheus exposition
-  GET /api/targets JSON health status per target
-  GET /api/gpu     JSON GPU readings (source-labelled: mock vs real)
-  GET /api/summary rollup: targets up/down, worst latency, GPU peak
+Health-checks the configured targets, reads GPU telemetry, and
+exposes both as Prometheus metrics plus a small JSON API. The
+Prometheus/Grafana/Alertmanager configs that consume this live in
+prometheus/, grafana/, and alertmanager/.
 """
 from __future__ import annotations
 
@@ -48,7 +37,6 @@ _started_at = time.time()
 
 
 async def _scrape_loop() -> None:
-    """Background loop: check targets + refresh GPU gauges."""
     while True:
         try:
             await checker.check_all()
@@ -65,7 +53,7 @@ async def _scrape_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = None
-    # Publish one GPU round immediately so /metrics is useful at once.
+    # One GPU round up front, so /metrics isn't empty until the first tick.
     try:
         metrics.publish_gpu_readings(gpu_provider.read())
     except Exception:
@@ -93,10 +81,8 @@ async def request_context(request: Request, call_next):
     response = await call_next(request)
     duration = time.perf_counter() - started
     response.headers["X-Request-ID"] = request_id
-    # Label by route template, not raw path: a 404 scan (or any client
-    # inventing URLs) would otherwise mint a new Prometheus series per
-    # path and blow up cardinality. Unmatched requests collapse into
-    # one "unmatched" series — same fix as the P1/P3 services.
+    # Label by route template, not raw path — otherwise every invented
+    # URL mints a new series. Unmatched requests share one "unmatched".
     route = request.scope.get("route")
     endpoint = route.path if route is not None else "unmatched"
     metrics.HTTP_REQUESTS.labels(
@@ -130,19 +116,16 @@ def root():
 
 @app.get("/version")
 def version():
-    """Service identity — same shape as the other portfolio services."""
     return {"service": "ai-infrastructure-monitoring", "version": app.version}
 
 
 @app.get("/health")
 def health():
-    """Liveness probe: the process is up."""
     return {"status": "ok"}
 
 
 @app.get("/ready")
 def ready():
-    """Readiness probe: checker and GPU provider are initialized."""
     return {
         "status": "ready",
         "targets_configured": len(settings.targets),
