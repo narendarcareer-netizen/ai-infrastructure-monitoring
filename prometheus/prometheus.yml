@@ -1,0 +1,44 @@
+# Prometheus scrape config for the AI infrastructure stack.
+# Jobs cover: Prometheus itself, this monitoring service, and the two
+# inference services from Projects 1 and 3. In docker-compose the
+# hostnames are compose service names; in Kubernetes use the
+# ServiceMonitor in k8s/ instead (Prometheus Operator).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: "ai-monitoring"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["monitoring:8000"]
+        labels:
+          service: "ai-infrastructure-monitoring"
+
+  # Project 1: ai-fastapi-docker-k8s sentiment service
+  - job_name: "ai-inference"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ai-inference:8000"]
+        labels:
+          service: "ai-inference-service"
+
+  # Project 3: gpu-llm-inference-vllm gateway
+  - job_name: "llm-gateway"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["llm-gateway:8000"]
+        labels:
+          service: "llm-gateway"

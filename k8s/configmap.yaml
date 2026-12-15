@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-monitoring-config
+  labels:
+    app: ai-monitoring
+data:
+  # Inference services to health-check (Project 1 + Project 3 service names).
+  TARGETS: "sentiment=http://ai-inference:80,llm=http://llm-gateway:80"
+  GPU_SOURCE: "auto"
+  SCRAPE_INTERVAL_SECONDS: "15"
+  CHECK_TIMEOUT_SECONDS: "3"

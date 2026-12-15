@@ -1,0 +1,127 @@
+# Alert rules for AI inference infrastructure.
+# Thresholds are starting points for a demo-scale deployment — tune
+# `for:` durations and latency budgets per service SLO in production.
+groups:
+  - name: inference-availability
+    rules:
+      - alert: InferenceTargetDown
+        expr: inference_target_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Inference target {{ $labels.target }} is down"
+          description: "Health checks for {{ $labels.target }} have failed for over 1 minute. Check the pod logs and /ready endpoint."
+
+      - alert: InferenceTargetFailureStreak
+        expr: inference_target_consecutive_failures >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Target {{ $labels.target }} has failed 3+ health checks in a row"
+          description: "Three consecutive failed checks at the default 15s interval is ~45s of outage — earlier than the error-rate alert, which averages over 5 minutes. If it keeps climbing, InferenceTargetDown follows."
+
+      - alert: HighTargetCheckErrorRate
+        expr: |
+          sum by (target) (rate(inference_target_checks_total{result="error"}[5m]))
+            / clamp_min(sum by (target) (rate(inference_target_checks_total[5m])), 0.001)
+          > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Target {{ $labels.target }} failing >20% of health checks"
+          description: "Health-check error rate for {{ $labels.target }} is above 20% over 5 minutes — the service is flapping or overloaded."
+
+      - alert: PrometheusTargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }})"
+          description: "Scrape target {{ $labels.instance }} has been unreachable for over 1 minute."
+
+  - name: inference-latency
+    rules:
+      - alert: HighInferenceLatency
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(predict_latency_seconds_bucket[5m])))
+          > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sentiment service p95 predict latency above 500ms"
+          description: "p95 /predict latency has exceeded 500ms for 5 minutes. Check CPU saturation and HPA replica count."
+
+      - alert: HighLLMTimeToFirstToken
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(llm_ttft_seconds_bucket[5m])))
+          > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM gateway p95 time-to-first-token above 2s"
+          description: "Users wait over 2s for the first token. Check queue depth (llm_in_flight_requests) and GPU utilization."
+
+      - alert: SlowTargetHealthChecks
+        expr: inference_target_latency_seconds > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Health checks for {{ $labels.target }} taking over 1s"
+          description: "The /health endpoint of {{ $labels.target }} is slow, which usually means the event loop is saturated."
+
+  - name: gpu-saturation
+    rules:
+      - alert: HighGPUUtilization
+        expr: gpu_utilization_percent > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU {{ $labels.gpu }} utilization above 90% for 10m"
+          description: "Sustained high GPU utilization risks queueing latency. Consider scaling replicas or adding a GPU node."
+
+      - alert: GPUMemoryNearFull
+        expr: |
+          gpu_memory_used_bytes / clamp_min(gpu_memory_total_bytes, 1) > 0.92
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "GPU {{ $labels.gpu }} memory above 92%"
+          description: "GPU memory is nearly exhausted — vLLM KV-cache pressure or an OOM is likely. Reduce max_model_len / gpu_memory_utilization or add capacity."
+
+      - alert: HighGPUTemperature
+        expr: gpu_temperature_celsius > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU {{ $labels.gpu }} temperature above 85C"
+          description: "GPU is running hot; sustained temperatures throttle clocks and shorten hardware life."
+
+  - name: monitoring-health
+    rules:
+      - alert: MonitoringScrapeErrors
+        expr: rate(monitoring_scrape_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Monitoring service failing checks for {{ $labels.target }}"
+          description: "The monitoring service itself is recording scrape errors — distinguish a target outage from a monitoring outage before paging."
+
+      - alert: GPUReadErrors
+        expr: rate(monitoring_gpu_read_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU telemetry reads are failing"
+          description: "nvidia-smi reads are failing on the monitoring host; GPU panels and saturation alerts are blind until this clears."

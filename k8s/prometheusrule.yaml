@@ -1,0 +1,50 @@
+# Prometheus Operator equivalent of prometheus/alerts.yml (subset:
+# the availability + GPU-saturation rules). Requires Prometheus
+# Operator CRDs in the cluster.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ai-infrastructure-alerts
+  labels:
+    app: ai-monitoring
+spec:
+  groups:
+    - name: inference-availability
+      rules:
+        - alert: InferenceTargetDown
+          expr: inference_target_up == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Inference target {{ $labels.target }} is down"
+        - alert: InferenceTargetFailureStreak
+          expr: inference_target_consecutive_failures >= 3
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Target {{ $labels.target }} has failed 3+ health checks in a row"
+        - alert: PrometheusTargetDown
+          expr: up == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Prometheus cannot scrape {{ $labels.job }}"
+    - name: gpu-saturation
+      rules:
+        - alert: HighGPUUtilization
+          expr: gpu_utilization_percent > 90
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "GPU {{ $labels.gpu }} utilization above 90% for 10m"
+        - alert: GPUMemoryNearFull
+          expr: gpu_memory_used_bytes / clamp_min(gpu_memory_total_bytes, 1) > 0.92
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "GPU {{ $labels.gpu }} memory above 92%"

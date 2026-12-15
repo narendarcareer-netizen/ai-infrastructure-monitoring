@@ -1,0 +1,17 @@
+# Prometheus Operator: scrape the monitoring service (and, via the
+# same pattern, the inference services). Requires the Prometheus
+# Operator CRDs (e.g. kube-prometheus-stack) in the cluster.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ai-monitoring
+  labels:
+    app: ai-monitoring
+spec:
+  selector:
+    matchLabels:
+      app: ai-monitoring
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s

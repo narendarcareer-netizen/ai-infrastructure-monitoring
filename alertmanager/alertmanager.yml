@@ -1,0 +1,25 @@
+# Alertmanager routing. The default receiver is a webhook placeholder —
+# point it at Slack/PagerDuty/your incident tool before relying on it.
+# Critical alerts route to the same receiver with a shorter repeat
+# interval; split receivers per severity when on-call rotations exist.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: "default"
+  group_by: ["alertname", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: "default"
+      repeat_interval: 1h
+
+receivers:
+  - name: "default"
+    webhook_configs:
+      # Placeholder endpoint — replace with a real webhook URL.
+      - url: "http://localhost:5001/alerts"
+        send_resolved: true

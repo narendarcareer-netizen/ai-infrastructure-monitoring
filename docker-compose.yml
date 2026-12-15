@@ -1,0 +1,65 @@
+# Full local monitoring stack: monitoring service + Prometheus +
+# Grafana + Alertmanager. The two inference services (Projects 1 & 3)
+# are optional targets — start them separately and they will be
+# health-checked via the TARGETS env var / scraped if reachable.
+services:
+  monitoring:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # name=url pairs; compose service names resolve on the stack network.
+      TARGETS: "sentiment=http://ai-inference:8000,llm=http://llm-gateway:8000"
+      GPU_SOURCE: "auto"
+      SCRAPE_INTERVAL_SECONDS: "15"
+    # On a GPU host, uncomment to read real nvidia-smi telemetry:
+    # runtime: nvidia
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    depends_on:
+      - monitoring
+      - alertmanager
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # Demo credential for local use only — change before any shared deployment.
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  prometheus-data:
+  grafana-data:
