@@ -8,6 +8,7 @@ os.environ.setdefault("TARGETS", "sentiment=http://ai-inference:8000")
 
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 
 from app.main import app
 
@@ -77,6 +78,43 @@ def test_api_summary_rollup(client):
     assert body["uptime_seconds"] >= 0
 
 
+def _failing_gpu_read(monkeypatch):
+    from app import main
+
+    def boom():
+        raise RuntimeError("nvidia-smi exploded")
+
+    monkeypatch.setattr(main.gpu_provider, "read", boom)
+
+
+def test_api_gpu_returns_503_and_counts_read_failure(client, monkeypatch):
+    # A dead GPU read is a 503 with the reason, and it increments
+    # the same counter the scrape loop uses — otherwise the
+    # "monitoring itself is failing" alert can't see API failures.
+    _failing_gpu_read(monkeypatch)
+    before = REGISTRY.get_sample_value("monitoring_gpu_read_errors_total") or 0.0
+    r = client.get("/api/gpu")
+    assert r.status_code == 503
+    body = r.json()
+    assert body["gpus"] == []
+    assert "RuntimeError" in body["error"]
+    after = REGISTRY.get_sample_value("monitoring_gpu_read_errors_total")
+    assert after == before + 1
+
+
+def test_api_summary_keeps_target_rollup_when_gpu_read_fails(client, monkeypatch):
+    # The target rollup is still good data when GPU telemetry is
+    # down; summary should degrade, not 500.
+    _failing_gpu_read(monkeypatch)
+    r = client.get("/api/summary")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["targets_total"] == 1
+    assert body["gpu"]["count"] == 0
+    assert "RuntimeError" in body["gpu"]["error"]
+    assert body["gpu"]["max_utilization_percent"] is None
+
+
 def test_metrics_exposes_prometheus_series(client):
     client.get("/api/gpu")  # ensure GPU gauges are populated
     r = client.get("/metrics")
@@ -97,6 +135,48 @@ def test_metrics_exposes_prometheus_series(client):
 def test_request_id_header_present(client):
     r = client.get("/health")
     assert r.headers.get("X-Request-ID")
+
+
+def test_request_id_echoed_when_well_formed(client):
+    r = client.get("/health", headers={"X-Request-ID": "req_2026.12-19"})
+    assert r.headers["X-Request-ID"] == "req_2026.12-19"
+
+
+def test_junk_request_id_is_replaced_not_echoed(client):
+    # The id lands in log lines and the response header; echoing
+    # arbitrary client text there is asking for log pollution.
+    junk = "bad id with spaces " + "x" * 200
+    r = client.get("/health", headers={"X-Request-ID": junk})
+    assert r.headers["X-Request-ID"] != junk
+    assert len(r.headers["X-Request-ID"]) == 32  # fresh uuid hex
+
+
+def test_unhandled_handler_error_is_counted_as_500(monkeypatch):
+    # A crashing handler must show up in http_requests_total as a
+    # 500. Before the middleware recorded it, the 500 existed only
+    # in the response — the metrics showed nothing wrong.
+    from app import main
+
+    def boom():
+        raise RuntimeError("summary exploded")
+
+    monkeypatch.setattr(main.checker, "summary", boom)
+    with TestClient(main.app, raise_server_exceptions=False) as c:
+
+        def count(series_prefix: str) -> float:
+            for line in c.get("/metrics").text.splitlines():
+                if line.startswith(series_prefix):
+                    return float(line.rsplit(" ", 1)[1])
+            return 0.0
+
+        counter = 'http_requests_total{endpoint="/api/summary",method="GET",status="500"}'
+        histogram = 'http_request_duration_seconds_count{endpoint="/api/summary"}'
+        before_counter = count(counter)
+        before_histogram = count(histogram)
+        r = c.get("/api/summary")
+        assert r.status_code == 500
+        assert count(counter) == before_counter + 1
+        assert count(histogram) == before_histogram + 1
 
 
 def test_metrics_label_by_route_template_not_raw_path(client):

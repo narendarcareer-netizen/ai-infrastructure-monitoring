@@ -27,6 +27,12 @@ def test_parse_targets_pairs():
     assert targets[0].health_url == "http://ai-inference:8000/health"
 
 
+def test_parse_targets_accepts_dotted_name_and_path_prefix():
+    targets = parse_targets("llm.gateway=http://llm:8000/api")
+    assert targets[0].name == "llm.gateway"
+    assert targets[0].health_url == "http://llm:8000/api/health"
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -35,6 +41,15 @@ def test_parse_targets_pairs():
         "name=",
         "name=ftp://x:8000",
         "a=http://x:8000,a=http://y:8000",  # duplicate names
+        # Names become Prometheus label values; spaces and quotes
+        # break PromQL matchers and dashboard variables.
+        "bad name=http://x:8000",
+        'we"ird=http://x:8000',
+        # These pass a startswith check, then fail every health
+        # check forever instead of failing startup once.
+        "name=http://:8000",  # no host
+        "name=http://x:99999",  # port out of range
+        "name=http://exa mple.com",  # whitespace in host
     ],
 )
 def test_parse_targets_rejects_bad_input(raw):

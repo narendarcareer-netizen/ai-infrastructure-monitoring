@@ -6,7 +6,9 @@ startup, not quietly monitor nothing.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 
 def _env(name: str, default: str) -> str:
@@ -41,6 +43,30 @@ class Target:
         return f"{self.url}/health"
 
 
+# Target names become Prometheus label values and Grafana variable
+# values. A name with spaces or quotes is legal in a label but
+# breaks hand-written PromQL matchers and dashboard templating, so
+# keep names to the characters that are safe everywhere.
+_TARGET_NAME_OK = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_target_url(url: str) -> None:
+    # startswith("http://") isn't enough: "http://:8000" and
+    # "http://host:99999" pass it, then fail every health check
+    # forever instead of failing startup once.
+    if any(c.isspace() for c in url):
+        raise ValueError(f"target URL must not contain whitespace, got: {url!r}")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"target URL must start with http(s)://, got: {url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"target URL must include a host, got: {url!r}")
+    try:
+        parsed.port  # raises ValueError on an out-of-range port
+    except ValueError:
+        raise ValueError(f"target URL has an invalid port, got: {url!r}") from None
+
+
 def parse_targets(raw: str) -> list[Target]:
     """Parse TARGETS: comma-separated name=url pairs.
 
@@ -60,8 +86,12 @@ def parse_targets(raw: str) -> list[Target]:
         name, url = name.strip(), url.strip().rstrip("/")
         if not name or not url:
             raise ValueError(f"TARGETS entry must be name=url, got: {chunk!r}")
-        if not url.startswith(("http://", "https://")):
-            raise ValueError(f"target URL must start with http(s)://, got: {url!r}")
+        if not _TARGET_NAME_OK.match(name):
+            raise ValueError(
+                f"target name must use letters, digits, dot, dash, or "
+                f"underscore, got: {name!r}"
+            )
+        _validate_target_url(url)
         targets.append(Target(name=name, url=url))
     names = [t.name for t in targets]
     if len(names) != len(set(names)):

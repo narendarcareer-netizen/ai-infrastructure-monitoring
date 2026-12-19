@@ -25,8 +25,8 @@ One detail that matters: health checks run with `trust_env=False`. Early on, a p
 - `GET /version` — name and version
 - `GET /health` / `GET /ready` — liveness and readiness probes
 - `GET /api/targets` — per-target JSON: up or down, last status code, last latency, error rate, consecutive failures, last error
-- `GET /api/gpu` — current GPU readings as JSON
-- `GET /api/summary` — the rollup I actually look at: targets up/down, worst latency, worst failure streak, whether any target has never been checked, oldest check age, GPU peaks
+- `GET /api/gpu` — current GPU readings as JSON. If the GPU read itself fails (nvidia-smi exits nonzero, say), this returns 503 with the error instead of a bare 500
+- `GET /api/summary` — the rollup I actually look at: targets up/down, worst latency, worst failure streak, whether any target has never been checked, oldest check age, GPU peaks. A failed GPU read doesn't take this down — the `gpu` block reports `count: 0` and an `error` string, and the target rollup is still there
 - `GET /metrics` — Prometheus exposition
 
 If a target shows as down but you think it's fine, `/api/targets` has the `last_error` — usually it's a wrong URL in `TARGETS` (missing port, or a hostname that only resolves inside the compose network).
@@ -40,8 +40,8 @@ The full list is in `app/metrics.py`; these are the ones the alerts and dashboar
 - `inference_target_check_duration_seconds{target}` — histogram of health-check duration, including failed checks. A histogram that only timed successes would hide the slow-failure case, which is exactly the case where `/health` itself starts timing out.
 - `inference_target_last_check_timestamp_seconds{target}` — Unix time of the last check, 0 if never checked. If the scrape loop dies, this goes stale instead of leaving a frozen `up=1` behind.
 - `gpu_utilization_percent`, `gpu_memory_used_fraction`, `gpu_temperature_celsius` — each labelled with `gpu` and `source`.
-- `http_requests_total` and `http_request_duration_seconds` for this service itself, labelled by route template rather than raw path. Unmatched paths collapse into one `unmatched` series, so a client inventing URLs can't mint a new time series per 404.
-- `monitoring_scrape_errors_total` and `monitoring_gpu_read_errors_total` — so "the monitoring is broken" looks different from "the target is down."
+- `http_requests_total` and `http_request_duration_seconds` for this service itself, labelled by route template rather than raw path. Unmatched paths collapse into one `unmatched` series, so a client inventing URLs can't mint a new time series per 404. Unhandled handler errors are recorded as 500s before they propagate — a monitoring service whose own crashes don't show in its metrics would be a special kind of useless. Responses also carry an `X-Request-ID`: yours is echoed back if it looks like an id (letters, digits, dot, dash, underscore, up to 128 chars), otherwise you get a fresh uuid, because the id ends up in log lines.
+- `monitoring_scrape_errors_total` and `monitoring_gpu_read_errors_total` — so "the monitoring is broken" looks different from "the target is down." GPU read failures count here no matter which path hit them, scrape loop or API request.
 
 ### About the GPU source label
 
@@ -69,7 +69,7 @@ Everything is environment variables, so the same image runs locally, under compo
 
 | Variable | Default | What it does |
 |---|---|---|
-| `TARGETS` | _(empty)_ | `name=url` pairs, comma-separated. Empty is allowed — the service still serves its own metrics and GPU readings. Malformed entries fail startup rather than silently monitoring nothing. |
+| `TARGETS` | _(empty)_ | `name=url` pairs, comma-separated. Empty is allowed — the service still serves its own metrics and GPU readings. Malformed entries fail startup rather than silently monitoring nothing: names are limited to letters, digits, dot, dash, and underscore (they become Prometheus label values), and URLs need a real host and a valid port, so `http://:8000` fails at boot instead of failing every check round forever. |
 | `SCRAPE_INTERVAL_SECONDS` | `15` | Seconds between check rounds |
 | `CHECK_TIMEOUT_SECONDS` | `3` | Per-target health-check timeout |
 | `GPU_SOURCE` | `auto` | `auto`, `mock`, or `nvidia-smi` |
@@ -113,11 +113,11 @@ For Kubernetes there's a plain set of manifests in `k8s/` — deployment, servic
 ## Tests
 
 ```bash
-pytest -q                        # 67 tests
+pytest -q                        # 78 tests
 python scripts/check_configs.py  # config validation without pytest
 ```
 
-The tests cover the target checker (success, HTTP error, connection error, the invalid-URL regression, concurrent rounds finishing in one timeout window rather than N), the failure-streak and error-rate bookkeeping, `nvidia-smi` CSV parsing and the mock's determinism, config parsing strictness, and the API surface including how HTTP metrics get labelled.
+The tests cover the target checker (success, HTTP error, connection error, the invalid-URL regression, concurrent rounds finishing in one timeout window rather than N), the failure-streak and error-rate bookkeeping, `nvidia-smi` CSV parsing and the mock's determinism, config parsing strictness, and the API surface — including how HTTP metrics get labelled, that a crashing handler still counts as a 500, and that a failed GPU read degrades `/api/summary` instead of killing it.
 
 `tests/test_config_files.py` is the one I'd point at first if you're wondering why config files have tests at all. A dashboard panel querying a misspelled metric name doesn't error — it just renders empty forever, and an alert on a metric that doesn't exist never fires and never complains. So the tests parse every shipped YAML/JSON file, check that alerts carry a severity and a summary, and verify that every metric referenced by a panel or an alert expression is one the services actually expose. `scripts/check_configs.py` is the standalone version of that for CI or a pre-commit hook.
 
